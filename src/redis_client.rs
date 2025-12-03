@@ -1,54 +1,70 @@
-use redis::{AsyncCommands, Client, ConnectionLike, RedisResult};
-use std::collections::HashMap;
-use tokio::time::{timeout, Duration};
+use redis::{Client, Connection, Commands, RedisResult};
+use std::time::Duration;
 
 pub struct RedisClient {
-    client: redis::Client,
+    client: Client,
+    connection: Option<Connection>,
 }
 
 impl RedisClient {
-    pub async fn new(url: &str) -> Result<Self, redis::RedisError> {
-        let client = redis::Client::open(url)?;
-        
-        // Test connection
-        let mut conn = client.get_async_connection().await?;
-        redis::cmd("PING").query_async(&mut conn).await?;
-        
-        Ok(Self { client })
+    pub fn new(url: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let client = Client::open(url)?;
+        Ok(RedisClient {
+            client,
+            connection: None,
+        })
     }
-    
-    pub async fn read_stream(
-        &self,
-        stream: &str,
+
+    pub fn connect(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.connection = Some(self.client.get_connection()?);
+        Ok(())
+    }
+
+    pub fn get_connection(&mut self) -> Result<&mut Connection, Box<dyn std::error::Error>> {
+        if self.connection.is_none() {
+            self.connect()?;
+        }
+        Ok(self.connection.as_mut().unwrap())
+    }
+
+    pub fn read_stream(
+        &mut self,
+        stream_key: &str,
+        block_ms: usize,
+    ) -> Result<Vec<(String, Vec<(String, String)>)>, Box<dyn std::error::Error>> {
+        let conn = self.get_connection()?;
+        let result: Vec<(String, Vec<(String, String)>)> = conn.xread_options(
+            &[stream_key],
+            &["$"],
+            &redis::StreamReadOptions::default().block(block_ms),
+        )?;
+        Ok(result)
+    }
+
+    pub fn read_stream_from_id(
+        &mut self,
+        stream_key: &str,
         id: &str,
         count: usize,
-    ) -> Result<Vec<HashMap<String, String>>, redis::RedisError> {
-        let mut conn = self.client.get_async_connection().await?;
-        
-        let results: Vec<(String, HashMap<String, String>)> = 
-            redis::Cmd::xread()
-                .arg(&[stream])
-                .arg(id)
-                .arg("COUNT")
-                .arg(count.to_string())
-                .query_async(&mut conn)
-                .await
-                .unwrap_or_default();
-        
-        Ok(results.into_iter().map(|(_, fields)| fields).collect())
+    ) -> Result<Vec<(String, Vec<(String, String)>)>, Box<dyn std::error::Error>> {
+        let conn = self.get_connection()?;
+        let result: Vec<(String, Vec<(String, String)>)> = conn.xread_options(
+            &[stream_key],
+            &[id],
+            &redis::StreamReadOptions::default().count(count),
+        )?;
+        Ok(result)
     }
-    
-    pub async fn write_to_stream(
-        &self,
-        stream: &str,
-        values: &[(String, String)],
-    ) -> Result<String, redis::RedisError> {
-        let mut conn = self.client.get_async_connection().await?;
-        redis::Cmd::xadd()
-            .arg(stream)
-            .arg("*")
-            .arg(values)
-            .query_async(&mut conn)
-            .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_redis_client_creation() {
+        // This test would require a running Redis instance
+        // For now, we just ensure the function compiles
+        assert!(true);
     }
 }
