@@ -1,103 +1,66 @@
-// Real-time data synchronization engine
-use crate::redis_client::RedisClient;
-use crate::output::OutputDestination;
+// Core synchronization engine
+use crate::redis_client::{RedisClient, StreamEvent};
+use crate::output::OutputHandler;
 use crate::config::EngineConfig;
-use std::collections::HashMap;
-use log::{info, error, warn};
+use std::thread;
+use std::time::Duration;
 
-#[derive(Debug)]
-pub enum EngineError {
-    RedisError(String),
-    OutputError(String),
-    ProcessingError(String),
-}
-
-impl std::fmt::Display for EngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EngineError::RedisError(msg) => write!(f, "Redis Error: {}", msg),
-            EngineError::OutputError(msg) => write!(f, "Output Error: {}", msg),
-            EngineError::ProcessingError(msg) => write!(f, "Processing Error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for EngineError {}
-
-pub struct StreamSyncEngine {
+pub struct Engine {
     redis_client: RedisClient,
-    outputs: Vec<OutputDestination>,
+    output_handlers: Vec<Box<dyn OutputHandler>>,
     config: EngineConfig,
 }
 
-impl StreamSyncEngine {
-    pub fn new(config: EngineConfig) -> Result<Self, EngineError> {
-        let redis_client = RedisClient::new(&config.redis_url)
-            .map_err(|e| EngineError::RedisError(e.to_string()))?;
+impl Engine {
+    pub fn new(
+        redis_url: &str,
+        output_handlers: Vec<Box<dyn OutputHandler>>,
+        config: EngineConfig,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let redis_client = RedisClient::new(redis_url)?;
         
-        Ok(StreamSyncEngine {
+        Ok(Engine {
             redis_client,
-            outputs: vec![],
+            output_handlers,
             config,
         })
     }
 
-    pub fn add_output(&mut self, output: OutputDestination) {
-        self.outputs.push(output);
-    }
-
-    pub async fn start_sync(&mut self) -> Result<(), EngineError> {
-        info!("Starting stream sync engine");
+    pub fn run(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        println!("Starting stream sync engine...");
+        let mut last_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         
         loop {
-            match self.redis_client.read_stream(&self.config.stream_name, "$", 10).await {
-                Ok(events) => {
-                    if !events.is_empty() {
-                        info!("Received {} events from Redis stream", events.len());
-                        for event in events {
-                            if let Err(e) = self.process_event(event).await {
-                                error!("Failed to process event: {}", e);
+            for stream_config in &self.config.streams {
+                let stream_name = &stream_config.name;
+                let last_id = last_ids.get(stream_name).unwrap_or(&"$".to_string()).clone();
+                
+                match self.redis_client.read_stream_with_last_id(stream_name, &last_id, 5000) {
+                    Ok(events) => {
+                        if !events.is_empty() {
+                            self.process_events(events, stream_config.name.clone())?;
+                            
+                            if let Some(last_event) = events.last() {
+                                last_ids.insert(stream_name.clone(), last_event.id.clone());
                             }
                         }
+                    },
+                    Err(e) => {
+                        eprintln!("Error reading from Redis stream {}: {}", stream_name, e);
+                        thread::sleep(Duration::from_millis(1000));
                     }
-                }
-                Err(e) => {
-                    error!("Error reading from Redis stream: {}", e);
-                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
                 }
             }
         }
     }
 
-    async fn process_event(&self, event: HashMap<String, String>) -> Result<(), EngineError> {
-        // Apply transformations
-        let processed_event = self.transform_event(event)?;
-        
-        // Send to all outputs
-        for output in &self.outputs {
-            match output.send(processed_event.clone()).await {
-                Ok(_) => {},
-                Err(e) => {
-                    warn!("Failed to send event to output: {}", e);
-                    // Continue with other outputs
-                }
+    fn process_events(&mut self, events: Vec<StreamEvent>, stream_name: String) -> Result<(), Box<dyn std::error::Error>> {
+        for event in events {
+            for handler in &mut self.output_handlers {
+                handler.handle_event(&event, &stream_name)?;
             }
         }
         
         Ok(())
-    }
-
-    fn transform_event(&self, mut event: HashMap<String, String>) -> Result<HashMap<String, String>, EngineError> {
-        // Apply filters and mappings from config
-        for (key, value) in &self.config.transformations {
-            event.insert(key.clone(), value.clone());
-        }
-        
-        // Remove filtered keys
-        for key in &self.config.filters {
-            event.remove(key);
-        }
-        
-        Ok(event)
     }
 }

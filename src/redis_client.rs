@@ -1,84 +1,69 @@
-// Redis client implementation for stream operations
-use redis::{AsyncCommands, Client, ConnectionLike};
+// Redis client implementation for the stream sync engine
+use redis::{Client, Commands, Connection, RedisResult};
 use std::collections::HashMap;
-use log::error;
-
-#[derive(Debug)]
-pub enum RedisClientError {
-    ConnectionError(String),
-    CommandError(String),
-    ParseError(String),
-}
-
-impl std::fmt::Display for RedisClientError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RedisClientError::ConnectionError(msg) => write!(f, "Connection Error: {}", msg),
-            RedisClientError::CommandError(msg) => write!(f, "Command Error: {}", msg),
-            RedisClientError::ParseError(msg) => write!(f, "Parse Error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for RedisClientError {}
+use std::time::Duration;
 
 pub struct RedisClient {
-    client: Client,
+    connection: Connection,
 }
 
 impl RedisClient {
-    pub fn new(url: &str) -> Result<Self, RedisClientError> {
-        let client = Client::open(url)
-            .map_err(|e| RedisClientError::ConnectionError(e.to_string()))?;
+    pub fn new(url: &str) -> Result<Self, redis::RedisError> {
+        let client = Client::open(url)?;
+        let connection = client.get_connection().map_err(|e| {
+            eprintln!("Failed to connect to Redis: {}", e);
+            e
+        })?;
         
-        Ok(RedisClient { client })
+        Ok(RedisClient { connection })
     }
 
-    pub async fn read_stream(
-        &mut self,
-        stream: &str,
-        id: &str,
-        count: usize,
-    ) -> Result<Vec<HashMap<String, String>>, RedisClientError> {
-        let mut conn = self.client.get_async_connection().await
-            .map_err(|e| RedisClientError::ConnectionError(e.to_string()))?;
+    pub fn read_stream(&mut self, stream_name: &str, block_ms: usize) -> RedisResult<Vec<StreamEvent>> {
+        // XREAD with blocking timeout to consume from stream
+        let mut cmd = redis::cmd("XREAD");
+        cmd.arg("BLOCK").arg(block_ms).arg("STREAMS")
+           .arg(stream_name)
+           .arg("$");
         
-        let result: Vec<(String, Vec<(String, String)>)> = conn
-            .xread_options(
-                &[stream],
-                &[id],
-                &redis::streams::StreamReadOptions::default().count(count),
-            )
-            .await
-            .map_err(|e| RedisClientError::CommandError(e.to_string()))?;
-
+        let results: Vec<(String, Vec<(String, HashMap<String, String>)>)> = cmd.query(&mut self.connection)?;
+        
         let mut events = Vec::new();
-        for (_, entries) in result {
-            for entry in entries {
-                let mut event_map = HashMap::new();
-                for (field, value) in entry.1 {
-                    event_map.insert(field, value);
-                }
-                events.push(event_map);
+        for (_, entries) in results {
+            for (id, fields) in entries {
+                events.push(StreamEvent {
+                    id,
+                    fields,
+                });
             }
         }
-
+        
         Ok(events)
     }
 
-    pub async fn add_to_stream(
-        &mut self,
-        stream: &str,
-        fields: &[(&str, &str)],
-    ) -> Result<String, RedisClientError> {
-        let mut conn = self.client.get_async_connection().await
-            .map_err(|e| RedisClientError::ConnectionError(e.to_string()))?;
+    pub fn read_stream_with_last_id(&mut self, stream_name: &str, last_id: &str, block_ms: usize) -> RedisResult<Vec<StreamEvent>> {
+        let mut cmd = redis::cmd("XREAD");
+        cmd.arg("COUNT").arg(100).arg("BLOCK").arg(block_ms).arg("STREAMS")
+           .arg(stream_name)
+           .arg(last_id);
         
-        let id: String = conn
-            .xadd(stream, "*", fields)
-            .await
-            .map_err(|e| RedisClientError::CommandError(e.to_string()))?;
+        let results: Vec<(String, Vec<(String, HashMap<String, String>)>)> = cmd.query(&mut self.connection)?;
         
-        Ok(id)
+        let mut events = Vec::new();
+        for (_, entries) in results {
+            for (id, fields) in entries {
+                events.push(StreamEvent {
+                    id,
+                    fields,
+                });
+            }
+        }
+        
+        Ok(events)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamEvent {
+    pub id: String,
+    pub fields: HashMap<String, String>,
 }
