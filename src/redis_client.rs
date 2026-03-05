@@ -1,119 +1,80 @@
-// Redis client module for connecting to Redis streams
-use redis::{Client, Commands, Connection, RedisResult};
-use std::time::Duration;
+use redis::{AsyncCommands, Client, RedisResult};
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{debug, error};
+use serde_json::Value;
 
-#[derive(Debug)]
-pub enum RedisError {
-    ConnectionFailed(String),
-    StreamReadFailed(String),
-    StreamWriteFailed(String),
+#[derive(Debug, Clone)]
+pub struct StreamEvent {
+    pub stream: String,
+    pub id: String,
+    pub fields: std::collections::HashMap<String, String>,
 }
 
-impl std::fmt::Display for RedisError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RedisError::ConnectionFailed(msg) => write!(f, "Redis connection failed: {}", msg),
-            RedisError::StreamReadFailed(msg) => write!(f, "Redis stream read failed: {}", msg),
-            RedisError::StreamWriteFailed(msg) => write!(f, "Redis stream write failed: {}", msg),
-        }
+#[derive(Debug)]
+pub struct RedisClientError {
+    details: String,
+}
+
+impl RedisClientError {
+    pub fn new(msg: &str) -> RedisClientError {
+        RedisClientError{details: msg.to_string()}
     }
 }
 
-impl std::error::Error for RedisError {}
+impl std::fmt::Display for RedisClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.details)
+    }
+}
 
+impl std::error::Error for RedisClientError {}
+
+#[derive(Clone)]
 pub struct RedisClient {
-    connection: Connection,
+    client: Client,
 }
 
 impl RedisClient {
-    pub fn new(redis_url: &str) -> Result<Self, RedisError> {
-        let client = Client::open(redis_url)
-            .map_err(|e| RedisError::ConnectionFailed(e.to_string()))?;
-        
-        let connection = client.get_connection()
-            .map_err(|e| RedisError::ConnectionFailed(e.to_string()))?;
-        
-        Ok(RedisClient { connection })
+    pub fn new(url: &str) -> Result<Self, RedisClientError> {
+        let client = Client::open(url).map_err(|e| RedisClientError::new(&format!("Failed to connect to Redis: {}", e)))?;
+        Ok(RedisClient { client })
     }
-    
-    pub fn read_stream(&mut self, stream_name: &str, block_ms: u64) -> Result<Vec<redis::Value>, RedisError> {
-        let mut cmd = redis::cmd("XREAD");
-        cmd.arg("BLOCK").arg(block_ms).arg("STREAMS");
-        cmd.arg(stream_name).arg("$");
+
+    pub async fn consume_stream(
+        &self,
+        stream_name: &str,
+        sender: UnboundedSender<StreamEvent>,
+    ) -> Result<(), RedisClientError> {
+        let mut conn = self.client.get_async_connection().await
+            .map_err(|e| RedisClientError::new(&format!("Connection failed: {}", e)))?;
         
-        let result: RedisResult<redis::Value> = cmd.query(&mut self.connection);
-        
-        match result {
-            Ok(value) => {
-                // Process the response based on Redis protocol
-                if let redis::Value::Bulk(values) = value {
-                    Ok(values)
-                } else {
-                    Err(RedisError::StreamReadFailed("Unexpected response format".to_string()))
+        loop {
+            let result: RedisResult<Vec<(String, Vec<(String, Vec<(String, String)>)>)>> = 
+                conn.xread_options(&[stream_name], &["0-0"], &redis::streams::StreamReadOptions::default().block(5000)).await;
+            
+            match result {
+                Ok(streams) => {
+                    for (stream, entries) in streams {
+                        for (id, fields) in entries {
+                            let event = StreamEvent {
+                                stream: stream.clone(),
+                                id,
+                                fields: fields.into_iter().collect(),
+                            };
+                            
+                            if let Err(e) = sender.send(event.clone()) {
+                                error!("Failed to send event to processor: {}", e);
+                                break;
+                            }
+                            debug!("Consumed event from stream {} with ID {}", stream, event.id);
+                        }
+                    }
+                }
+                Err(e) => {
+                    error!("Error reading from Redis stream {}: {}", stream_name, e);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 }
             }
-            Err(e) => Err(RedisError::StreamReadFailed(e.to_string())),
-        }
-    }
-    
-    pub fn write_to_stream(&mut self, stream_name: &str, fields: &[(&str, &str)]) -> Result<(), RedisError> {
-        let mut cmd = redis::cmd("XADD");
-        cmd.arg(stream_name).arg("*");
-        
-        for (field, value) in fields {
-            cmd.arg(field).arg(value);
-        }
-        
-        let result: RedisResult<()> = cmd.query(&mut self.connection);
-        
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) => Err(RedisError::StreamWriteFailed(e.to_string())),
-        }
-    }
-    
-    pub fn xread_group(
-        &mut self, 
-        group_name: &str, 
-        consumer_name: &str, 
-        streams: &[&str], 
-        ids: &[&str]
-    ) -> Result<Vec<redis::Value>, RedisError> {
-        let mut cmd = redis::cmd("XREADGROUP");
-        cmd.arg("GROUP").arg(group_name).arg(consumer_name);
-        cmd.arg("STREAMS");
-        
-        for stream in streams {
-            cmd.arg(stream);
-        }
-        
-        for id in ids {
-            cmd.arg(id);
-        }
-        
-        let result: RedisResult<redis::Value> = cmd.query(&mut self.connection);
-        
-        match result {
-            Ok(value) => {
-                if let redis::Value::Bulk(values) = value {
-                    Ok(values)
-                } else {
-                    Err(RedisError::StreamReadFailed("Unexpected response format from XREADGROUP".to_string()))
-                }
-            }
-            Err(e) => Err(RedisError::StreamReadFailed(e.to_string())),
-        }
-    }
-    
-    pub fn xack(&mut self, stream_name: &str, group_name: &str, id: &str) -> Result<bool, RedisError> {
-        let mut cmd = redis::cmd("XACK");
-        cmd.arg(stream_name).arg(group_name).arg(id);
-        
-        let result: RedisResult<i32> = cmd.query(&mut self.connection);
-        
-        match result {
-            Ok(acknowledged_count) => Ok(acknowledged_count > 0),
-            Err(e) => Err(RedisError::StreamReadFailed(e.to_string())),
         }
     }
 }
