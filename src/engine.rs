@@ -1,90 +1,68 @@
-use std::collections::HashMap;
-use tokio::sync::mpsc;
-use tracing::{error, info, warn};
 use crate::redis_client::RedisClient;
-use crate::config::StreamConfig;
-use crate::output::{OutputHandler, OutputError};
+use crate::config::EngineConfig;
+use crate::output::OutputHandler;
+use std::thread;
+use std::time::Duration;
 
-pub struct StreamEngine {
+pub struct StreamSyncEngine {
     redis_client: RedisClient,
-    output_handlers: HashMap<String, Box<dyn OutputHandler>>,
+    output_handler: OutputHandler,
+    config: EngineConfig,
 }
 
-impl StreamEngine {
-    pub fn new(redis_client: RedisClient) -> Self {
-        Self {
+impl StreamSyncEngine {
+    pub fn new(config: EngineConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut redis_client = RedisClient::new(&config.redis_url)?;
+        redis_client.connect()?;
+        
+        let output_handler = OutputHandler::new(config.output_config.clone());
+        
+        Ok(StreamSyncEngine {
             redis_client,
-            output_handlers: HashMap::new(),
-        }
+            output_handler,
+            config,
+        })
     }
 
-    pub async fn add_output_handler(&mut self, name: String, handler: Box<dyn OutputHandler>) {
-        self.output_handlers.insert(name, handler);
-    }
-
-    pub async fn start_processing(&mut self, stream_configs: Vec<StreamConfig>) -> Result<(), EngineError> {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+    pub fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        println!("Starting Stream Sync Engine...");
         
-        for config in stream_configs {
-            let client = self.redis_client.clone();
-            let output_tx = tx.clone();
-            let stream_name = config.name.clone();
+        loop {
+            match self.redis_client.read_stream(
+                &self.config.stream_name,
+                &self.config.consumer_group,
+                &self.config.consumer_id,
+                self.config.batch_size,
+            ) {
+                Ok(events) => {
+                    if !events.is_empty() {
+                        let event_ids: Vec<String> = events.iter()
+                            .filter_map(|event| event.get("message_id").cloned())
+                            .collect();
+                        
+                        for event in events {
+                            if let Err(e) = self.output_handler.handle_event(event) {
+                                eprintln!("Error handling event: {}", e);
+                            }
+                        }
+                        
+                        if let Err(e) = self.redis_client.acknowledge_messages(
+                            &self.config.stream_name,
+                            &self.config.consumer_group,
+                            &event_ids,
+                        ) {
+                            eprintln!("Error acknowledging messages: {}", e);
+                        }
+                    }
+                },
+                Err(_) => {
+                    // No events available, continue with backoff
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            }
             
-            tokio::spawn(async move {
-                if let Err(e) = client.consume_stream(&stream_name, output_tx).await {
-                    error!("Failed to consume stream {}: {}", stream_name, e);
-                }
-            });
+            thread::sleep(Duration::from_millis(self.config.poll_interval_ms));
         }
-        
-        drop(tx); // Close the sender so receiver knows when all streams are done
-        
-        while let Some(event) = rx.recv().await {
-            if let Err(e) = self.process_event(event).await {
-                match e {
-                    EngineError::OutputError(output_err) => {
-                        error!("Output handler error: {}", output_err);
-                    }
-                    EngineError::ProcessingError(msg) => {
-                        warn!("Event processing error: {}", msg);
-                    }
-                }
-            }
-        }
-        
-        Ok(())
-    }
-
-    async fn process_event(&self, event: crate::redis_client::StreamEvent) -> Result<(), EngineError> {
-        for (name, handler) in &self.output_handlers {
-            if let Err(e) = handler.handle_event(&event).await {
-                return Err(EngineError::OutputError(OutputError::new(format!("Handler '{}': {}", name, e))));
-            }
-        }
-        info!("Processed event from stream '{}' with ID {}", event.stream, event.id);
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub enum EngineError {
-    OutputError(OutputError),
-    ProcessingError(String),
-}
-
-impl std::fmt::Display for EngineError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EngineError::OutputError(e) => write!(f, "Output error: {}", e),
-            EngineError::ProcessingError(msg) => write!(f, "Processing error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for EngineError {}
-
-impl From<crate::redis_client::RedisClientError> for EngineError {
-    fn from(error: crate::redis_client::RedisClientError) -> Self {
-        EngineError::ProcessingError(error.to_string())
     }
 }
